@@ -1,0 +1,7 @@
+FROM python:3.11-slim
+WORKDIR /app
+RUN pip install --no-cache-dir flask pandas "pymongo[srv]" python-dotenv plotly requests
+COPY app/ app/
+COPY flask_app/ flask_app/
+ENV PYTHONPATH=/app
+CMD ["python", "flask_app/app.py"]

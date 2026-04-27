@@ -1,0 +1,332 @@
+================================================================
+ENERGY PROJECT — FIXES & RUN GUIDE
+================================================================
+Original repo : https://github.com/kunguteresa0-commits/energy-project
+Fixed version : energy-project-fixed/
+Date          : 2026-04-25
+================================================================
+
+
+================================================================
+WHAT WAS BROKEN AND WHAT WAS FIXED
+================================================================
+
+FIX 1 — AIRFLOW USING SQLITE (CRITICAL — would not start at all)
+-----------------------------------------------------------------
+Problem:
+  docker-compose.yml set AIRFLOW__DATABASE__SQL_ALCHEMY_CONN to
+  sqlite:////opt/airflow/airflow.db. SQLite does not support
+  LocalExecutor (the executor that allows tasks to run in parallel).
+  Airflow with SQLite and LocalExecutor deadlocks or crashes on startup.
+
+Fix:
+  Added a postgres:15 service (airflow-postgres) as Airflow's metadata
+  database. Updated SQL_ALCHEMY_CONN to:
+    postgresql+psycopg2://airflow:airflow@airflow-postgres/airflow
+  Also set AIRFLOW__CORE__EXECUTOR=LocalExecutor explicitly.
+
+
+FIX 2 — NO AIRFLOW INIT SERVICE (CRITICAL — database schema missing)
+----------------------------------------------------------------------
+Problem:
+  The webserver and scheduler containers started without anyone ever
+  running `airflow db migrate` to create the database schema, or
+  `airflow users create` to create an admin login. Both containers
+  would exit immediately with database errors.
+
+Fix:
+  Added an airflow-init service that runs:
+    airflow db migrate && airflow users create ...
+  The webserver and scheduler now use:
+    depends_on: airflow-init: condition: service_completed_successfully
+  so they only start after init succeeds.
+
+  Admin credentials: username=admin  password=admin
+
+
+FIX 3 — PACKAGES NOT INSTALLED IN AIRFLOW CONTAINERS (CRITICAL)
+-----------------------------------------------------------------
+Problem:
+  The apache/airflow:2.10.0 base image does not include pymongo,
+  requests, pandas, or python-dotenv. Every DAG task would fail
+  immediately with ModuleNotFoundError.
+
+Fix:
+  Added Dockerfile.airflow which extends the base image and installs
+  all required packages as the airflow user:
+    pip install requests pandas "pymongo[srv]" python-dotenv plotly
+  docker-compose now builds from this Dockerfile instead of pulling
+  the image directly.
+
+
+FIX 4 — FLASK SERVICE MISSING FROM DOCKER-COMPOSE (CRITICAL)
+--------------------------------------------------------------
+Problem:
+  flask_app/app.py existed but there was no Flask service in
+  docker-compose.yml. The dashboard was completely unreachable.
+
+Fix:
+  Added a flask-app service using Dockerfile.flask, exposed on
+  port 5000 and connected to the local mongo container:
+    MONGODB_URI: mongodb://mongo:27017/
+  The Flask image is built from Dockerfile.flask which installs
+  flask, pymongo, pandas, plotly.
+
+
+FIX 5 — PYTHONPATH NOT SET IN AIRFLOW CONTAINERS
+-------------------------------------------------
+Problem:
+  The DAG imports `from app.ingestion.eia_client import EIAClient`
+  but without PYTHONPATH=/opt/airflow, Python could not find the
+  app package even though ./app was mounted at /opt/airflow/app.
+
+Fix:
+  Added PYTHONPATH=/opt/airflow to all Airflow service environment
+  blocks. The app/ folder mounted at /opt/airflow/app/ is now
+  importable as `app.*`.
+  Similarly, PYTHONPATH=/app is set for the Flask container.
+
+
+FIX 6 — EIA_API_KEY AND DB_NAME NEVER INJECTED INTO CONTAINERS
+---------------------------------------------------------------
+Problem:
+  EIA_API_KEY and DB_NAME were defined in .env but never passed
+  to the Airflow or Flask containers. os.getenv("EIA_API_KEY")
+  returned None inside every container, causing API calls to fail
+  with 403 Forbidden.
+
+Fix:
+  Added EIA_API_KEY: ${EIA_API_KEY} and DB_NAME: ${DB_NAME:-energy_db}
+  to the x-airflow-common environment block and the flask-app
+  environment block.
+
+
+FIX 7 — MONGODB_URI USING LOCALHOST INSTEAD OF DOCKER HOSTNAME
+---------------------------------------------------------------
+Problem:
+  If .env had MONGODB_URI=mongodb://localhost:27017/, any container
+  trying to use that value would connect to its own loopback interface
+  (itself), not the mongo service on the Docker network. The connection
+  would always time out.
+
+Fix:
+  In docker-compose, MONGODB_URI is hardcoded to:
+    mongodb://mongo:27017/
+  "mongo" is the Docker service name — all containers on the same
+  Docker network can reach it by that hostname. The .env.example
+  still shows localhost for running scripts outside Docker.
+
+
+FIX 8 — MISSING HEALTH CHECKS AND INCORRECT depends_on ORDER
+------------------------------------------------------------
+Problem:
+  airflow-scheduler depended only on airflow-webserver, not on the
+  database being ready or init completing. mongo had no healthcheck.
+  Services were racing to start and failing randomly.
+
+Fix:
+  - Added healthcheck to mongo (mongosh ping) and airflow-postgres
+    (pg_isready).
+  - airflow-webserver and airflow-scheduler now both depend on
+    airflow-postgres (healthy) and airflow-init (completed).
+  - flask-app depends on mongo (healthy).
+
+
+FIX 9 — PLOTLY AND PSYCOPG2-BINARY MISSING FROM REQUIREMENTS.TXT
+-----------------------------------------------------------------
+Problem:
+  flask_app/app.py imports plotly but plotly was not in
+  requirements.txt. The Flask app would crash on import.
+  psycopg2-binary is needed for the PostgreSQL Airflow metadata DB.
+
+Fix:
+  Added to requirements.txt:
+    plotly>=5.18.0
+    psycopg2-binary>=2.9.0
+
+
+FIX 10 — REAL CREDENTIALS COMMITTED TO PUBLIC GITHUB
+-----------------------------------------------------
+Problem:
+  The .env file containing a real EIA API key and a MongoDB Atlas
+  connection string (with username and password) was committed and
+  pushed to a public repository.
+
+Fix:
+  .env is now listed in .gitignore and will never be committed.
+  A safe placeholder file .env.example has been provided instead.
+  ACTION REQUIRED: Rotate your EIA API key and MongoDB Atlas
+  password immediately — they were publicly exposed.
+
+
+FIX 11 — DUPLICATE DAG FILE IN WRONG LOCATION
+----------------------------------------------
+Problem:
+  The DAG existed in two places:
+    airflow/energy_pipeline_dag.py        ← NOT on Airflow's scan path
+    airflow/dags/energy_pipeline_dag.py   ← correct path
+  The one at the root of airflow/ was never picked up by Airflow.
+
+Fix:
+  Removed airflow/energy_pipeline_dag.py. Only the dags/ copy is kept.
+  Airflow scans /opt/airflow/dags/ (mapped from ./airflow/dags/).
+
+
+FIX 12 — DAG IMPORTS AT MODULE LEVEL CAUSED PARSE-TIME FAILURES
+----------------------------------------------------------------
+Problem:
+  In the original DAG, imports like `from app.ingestion...` were at
+  the top of the file. Airflow parses all DAG files at startup. If
+  the app package wasn't importable yet (race condition during init),
+  Airflow would mark the DAG as broken permanently.
+
+Fix:
+  All app imports are now inside the run_pipeline() function body.
+  They are only resolved at task execution time, not at DAG parse
+  time. This is standard Airflow practice.
+
+
+FIX 13 — check_data.py MISSING sys.path SETUP
+----------------------------------------------
+Problem:
+  check_data.py imported from app.loaders but had no sys.path setup.
+  Running `python check_data.py` from the project root would raise
+  ModuleNotFoundError unless PYTHONPATH was set manually.
+
+Fix:
+  Added sys.path.insert(0, ...) at the top so it works from the
+  project root without any environment setup.
+
+
+================================================================
+HOW TO RUN EVERYTHING
+================================================================
+
+PREREQUISITES
+--------------
+  - Docker Desktop installed and running
+  - A free EIA API key (register at https://www.eia.gov/opendata/register.php)
+
+
+STEP 1 — Create your .env file
+--------------------------------
+Copy .env.example to .env and fill in your API key:
+
+  copy .env.example .env        (Windows)
+  cp .env.example .env          (Mac/Linux)
+
+Edit .env and replace 'your_eia_api_key_here' with your actual key.
+Leave MONGODB_URI and DB_NAME as-is — Docker uses its own internal
+hostname, not what is set in .env for that variable.
+
+
+STEP 2 — Build and start everything
+-------------------------------------
+Run this from the project root (the folder containing docker-compose.yml):
+
+  docker-compose up --build
+
+On first run this will:
+  1. Build the custom Airflow image (installs pymongo, pandas, etc.)
+  2. Build the Flask image
+  3. Start MongoDB and PostgreSQL
+  4. Run airflow-init: initialises the Airflow DB and creates admin user
+  5. Start airflow-webserver and airflow-scheduler
+  6. Start the Flask dashboard
+
+Wait 2–3 minutes for all services to become healthy.
+You will see "✅ Connected to MongoDB" in the flask-app logs when ready.
+
+
+STEP 3 — Open Airflow and run the pipeline
+-------------------------------------------
+  URL      : http://localhost:8080
+  Username : admin
+  Password : admin
+
+1. Find the DAG named "energy_pipeline"
+2. If it shows "Paused", click the toggle to unpause it
+3. Click the ▶ (Trigger DAG) button to run it manually
+4. Click on the DAG → latest run → "run_pipeline" task → Logs
+   to watch it execute live
+
+A successful run loads petroleum spot price data from EIA into MongoDB.
+
+
+STEP 4 — Open the dashboard
+-----------------------------
+  URL: http://localhost:5000
+
+You will see a line chart of price trends and a data table.
+Use the dropdown to filter by time window (7 / 30 / 90 days / All).
+The page auto-refreshes every 60 seconds.
+
+Note: If you see "No chart data yet" on first open, the pipeline
+has not run yet. Complete Step 3 first.
+
+
+STEP 5 — Check data from the command line (optional)
+------------------------------------------------------
+Run this from the project root (requires pymongo and python-dotenv):
+
+  pip install pymongo python-dotenv
+  python check_data.py
+
+This connects directly to localhost:27017 and prints record counts.
+Make sure MongoDB is running (via docker-compose) before running this.
+
+
+STEP 6 — Run the pipeline without Airflow (standalone mode)
+------------------------------------------------------------
+To test the pipeline logic directly without Docker:
+
+  pip install -r requirements.txt
+  python run_pipeline.py
+
+This fetches from EIA and loads into whichever MongoDB MONGODB_URI
+in your .env points to (localhost:27017 by default).
+
+
+STEP 7 — Stop everything
+--------------------------
+To stop all containers (data is preserved in named volumes):
+
+  docker-compose down
+
+To stop AND delete all stored data (full reset):
+
+  docker-compose down -v
+
+
+================================================================
+SERVICE URLS SUMMARY
+================================================================
+  Airflow UI   →  http://localhost:8080   (admin / admin)
+  Dashboard    →  http://localhost:5000
+  MongoDB      →  localhost:27017
+
+
+================================================================
+NOTES
+================================================================
+  - The pipeline runs automatically every day at 03:00 UTC once
+    the DAG is unpaused. You can also trigger it manually anytime.
+
+  - Airflow 2 uses `airflow db migrate` to initialise the database.
+    (This is the updated command; `airflow db init` also works in 2.x
+    but `migrate` is the forward-compatible version.)
+
+  - The .env file MUST NEVER be committed to GitHub. It is already
+    listed in .gitignore. The original .env was publicly exposed —
+    rotate your EIA API key and MongoDB Atlas password immediately.
+
+  - If you want to use MongoDB Atlas instead of the local container:
+      1. Remove the `mongo` service from docker-compose.yml
+      2. Set MONGODB_URI in all service environment blocks to your
+         Atlas connection string:
+         mongodb+srv://username:password@cluster.mongodb.net/
+      3. Also update your local .env for run_pipeline.py / check_data.py
+
+  - docker-compose.yml uses a PostgreSQL database for Airflow's own
+    internal state (not your energy data). Your energy data lives in
+    MongoDB under the energy_db database.
